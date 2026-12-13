@@ -25,11 +25,15 @@
 
     <section class="card">
       <div class="push-row">
-        <input id="pushInput" type="text" placeholder="粘贴磁力 / ed2k / 迅雷链接" spellcheck="false" />
+        <textarea id="pushInput" rows="1" placeholder="粘贴磁力 / ed2k / 迅雷 / 40位哈希（支持多行）" spellcheck="false"></textarea>
         <button id="btnPush" class="primary">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10"/></svg>
           推送
         </button>
+      </div>
+      <div id="clipHint" class="clip-hint hidden">
+        <span id="clipHintText" class="clip-text"></span>
+        <button id="btnUseClip" class="text-btn small" type="button">填入</button>
       </div>
 
       <button id="folderBtn" class="folder-btn" title="点击选择保存目录">

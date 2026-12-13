@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "光鸭闪推 - 磁力推送到光鸭云盘",
-  "version": "2.2.2",
-  "description": "嗅探网页中的磁力/ed2k/迅雷链接，一键推送到光鸭云盘离线下载（云添加）。先登录网页版即可自动同步，支持自动续期与批量推送。",
+  "version": "2.3.0",
+  "description": "嗅探网页中的磁力/ed2k/迅雷/直链，一键或批量筛选推送到光鸭云盘离线下载（云添加）。先登录网页版即可自动同步，支持自动续期与去重提示。",
   "author": "guangya-flash-push",
   "minimum_chrome_version": "110",
   "icons": {
@@ -26,6 +26,14 @@
     "type": "module"
   },
   "options_page": "src/options/options.html",
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "打开光鸭闪推弹窗"
+    }
+  },
   "permissions": [
     "storage",
     "notifications",

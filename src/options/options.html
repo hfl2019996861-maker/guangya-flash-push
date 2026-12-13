@@ -52,6 +52,9 @@
           <span class="sw-text">自动续期登录<em>token 到期前自动续期，并同步回网页版登录态</em></span>
           <span class="switch"><input type="checkbox" id="optAutoRefresh" /><i></i></span>
         </label>
+        <div class="btns" style="margin-top: 10px; margin-bottom: 0;">
+          <button id="btnClearHistory" class="outline" type="button">清除推送去重历史</button>
+        </div>
       </section>
 
       <!-- 嗅探 -->
@@ -66,7 +69,10 @@
           <label class="check-row"><input type="checkbox" id="optSniffEd2k" />ed2k 链接</label>
           <label class="check-row"><input type="checkbox" id="optSniffThunder" />迅雷链接</label>
           <label class="check-row"><input type="checkbox" id="optSniffHttp" />HTTP 直链</label>
+          <label class="check-row"><input type="checkbox" id="optSniffBareHash" />40位 InfoHash</label>
         </div>
+        <label class="area-label" for="optHttpExts">HTTP 直链扩展名白名单（逗号分隔，开启 HTTP 直链时生效）</label>
+        <textarea id="optHttpExts" rows="2" placeholder="mp4,mkv,zip,rar,7z,iso,apk,dmg,torrent"></textarea>
         <label class="switch-row">
           <span class="sw-text">嗅探纯文本链接<em>识别页面正文中未做成超链接的磁力文本</em></span>
           <span class="switch"><input type="checkbox" id="optPlainText" /><i></i></span>

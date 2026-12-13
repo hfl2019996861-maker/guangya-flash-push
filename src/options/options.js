@@ -1,14 +1,15 @@
 import { GITHUB_URL } from "../shared/app-meta.js";
 
-// 光鸭闪推 - 设置页逻辑（发布版，改动自动保存）
+// 光鸭闪推 - 设置页逻辑（事件驱动，改动自动保存）
 
 const $ = (id) => document.getElementById(id);
 const send = (msg) => chrome.runtime.sendMessage(msg);
 
 let settings = null;
 let blacklistTimer = 0;
-// 黑名单有未落盘的编辑时置位，期间禁止任何回写，防止轮询吞掉用户输入
 let blacklistDirty = false;
+let httpExtsTimer = 0;
+let httpExtsDirty = false;
 
 const FIELD_MAP = {
   optConfirm: "confirmBeforePush",
@@ -19,6 +20,7 @@ const FIELD_MAP = {
   optSniffEd2k: "sniffEd2k",
   optSniffThunder: "sniffThunder",
   optSniffHttp: "sniffHttp",
+  optSniffBareHash: "sniffBareHash",
   optPlainText: "sniffPlainText",
   optPanel: "showPagePanel",
   optDebug: "debugMode",
@@ -32,7 +34,7 @@ function showToast(text, isErr) {
   el._t = setTimeout(() => (el.className = "toast"), 1800);
 }
 
-// ---------- 账号 ----------
+// ---------- 账号与设置加载 ----------
 
 async function load() {
   const state = await send({ type: "GY_GET_STATE" }).catch(() => null);
@@ -59,7 +61,7 @@ async function load() {
         img.src = avatarUrl.href;
         img.alt = "";
         img.className = "acc-avatar";
-        img.referrerpolicy = "no-referrer";
+        img.referrerPolicy = "no-referrer";
         img.onerror = () => img.remove();
         el.appendChild(img);
       }
@@ -76,15 +78,15 @@ async function load() {
 
   for (const [id, key] of Object.entries(FIELD_MAP)) {
     const field = $(id);
-    // 正在操作的开关不回写，避免轮询打断用户点击
-    if (document.activeElement !== field) field.checked = !!settings[key];
+    if (field && document.activeElement !== field) field.checked = !!settings[key];
   }
-  // 黑名单是自由输入区：只要还聚焦在此，就绝不覆盖（原逻辑 5s 一次轮询会吞掉正在输入的内容）
   if (!blacklistDirty && document.activeElement !== $("optBlacklist")) {
     $("optBlacklist").value = settings.blacklist || "";
   }
+  if (!httpExtsDirty && document.activeElement !== $("optHttpExts")) {
+    $("optHttpExts").value = settings.sniffHttpExts || "";
+  }
 
-  // 调试面板：入口常显（折叠态），日志区按开关
   $("debugPanels").style.display = settings.debugMode ? "" : "none";
 }
 
@@ -95,6 +97,7 @@ async function savePatch(patch) {
   if (resp?.ok) {
     settings = resp.settings;
     if ("blacklist" in patch) blacklistDirty = false;
+    if ("sniffHttpExts" in patch) httpExtsDirty = false;
     showToast("✓ 已保存");
   } else {
     showToast("保存失败，请重试", true);
@@ -102,11 +105,11 @@ async function savePatch(patch) {
 }
 
 for (const [id, key] of Object.entries(FIELD_MAP)) {
-  $(id).addEventListener("change", () => {
+  $(id)?.addEventListener("change", () => {
     savePatch({ [key]: $(id).checked });
-    // 调试开关切换时刷新面板可见性
     if (id === "optDebug") {
       $("debugPanels").style.display = $(id).checked ? "" : "none";
+      if ($(id).checked) loadDebugPanels();
     }
   });
 }
@@ -117,25 +120,51 @@ $("optBlacklist").addEventListener("input", () => {
   blacklistTimer = setTimeout(() => savePatch({ blacklist: $("optBlacklist").value.trim() }), 800);
 });
 
-// 失焦时立刻落盘，不等防抖，避免关页面丢改动
 $("optBlacklist").addEventListener("blur", () => {
   if (!blacklistDirty) return;
   clearTimeout(blacklistTimer);
   savePatch({ blacklist: $("optBlacklist").value.trim() });
 });
 
-// 防丢数据兜底：页面关闭前若有未落盘编辑，同步写一次
-window.addEventListener("pagehide", () => {
-  if (!blacklistDirty) return;
-  clearTimeout(blacklistTimer);
-  send({ type: "GY_UPDATE_SETTINGS", patch: { blacklist: $("optBlacklist").value.trim() } }).catch(
-    () => {}
+$("optHttpExts").addEventListener("input", () => {
+  httpExtsDirty = true;
+  clearTimeout(httpExtsTimer);
+  httpExtsTimer = setTimeout(
+    () => savePatch({ sniffHttpExts: $("optHttpExts").value.trim() }),
+    800
   );
 });
 
-// ---------- 账号操作 ----------
+$("optHttpExts").addEventListener("blur", () => {
+  if (!httpExtsDirty) return;
+  clearTimeout(httpExtsTimer);
+  savePatch({ sniffHttpExts: $("optHttpExts").value.trim() });
+});
+
+window.addEventListener("pagehide", () => {
+  const patch = {};
+  if (blacklistDirty) {
+    clearTimeout(blacklistTimer);
+    patch.blacklist = $("optBlacklist").value.trim();
+  }
+  if (httpExtsDirty) {
+    clearTimeout(httpExtsTimer);
+    patch.sniffHttpExts = $("optHttpExts").value.trim();
+  }
+  if (Object.keys(patch).length) {
+    send({ type: "GY_UPDATE_SETTINGS", patch }).catch(() => {});
+  }
+});
+
+// ---------- 账号与历史操作 ----------
 
 $("btnOpenLogin").addEventListener("click", () => send({ type: "GY_OPEN_LOGIN" }));
+
+$("btnClearHistory").addEventListener("click", async () => {
+  if (!confirm("确定清除本地推送去重历史？清除后页面将不再显示“已推过”标记。")) return;
+  const resp = await send({ type: "GY_CLEAR_HISTORY" }).catch(() => null);
+  showToast(resp?.ok ? "✓ 已清除推送历史" : "清除失败", !resp?.ok);
+});
 
 $("optionsGithub").href = GITHUB_URL;
 
@@ -164,7 +193,9 @@ $("btnRefresh").addEventListener("click", async () => {
   try {
     const resp = await send({ type: "GY_FORCE_REFRESH" }).catch(() => null);
     if (resp?.ok) {
-      showToast(`✓ 续期成功，新有效期至 ${resp.expiresAt ? new Date(resp.expiresAt).toLocaleString() : "未知"}`);
+      showToast(
+        `✓ 续期成功，新有效期至 ${resp.expiresAt ? new Date(resp.expiresAt).toLocaleString() : "未知"}`
+      );
     } else {
       showToast(resp?.error || "续期失败，请重新打开网页版登录", true);
     }
@@ -198,11 +229,16 @@ $("btnImport").addEventListener("click", async () => {
   }
 });
 
-// ---------- 调试面板 ----------
+// ---------- 调试面板（修复漏读 gyUserRaw） ----------
 
 async function loadDebugPanels() {
-  if (!(await send({ type: "GY_GET_STATE" }).catch(() => null))?.settings?.debugMode) return;
-  const store = await chrome.storage.local.get(["gyCaptureLog", "gyDiag", "gyCredShape", "gySwStart"]);
+  if (!settings?.debugMode) return;
+  const store = await chrome.storage.local.get([
+    "gyCaptureLog",
+    "gyDiag",
+    "gyCredShape",
+    "gyUserRaw",
+  ]);
 
   const cap = store.gyCaptureLog;
   $("captureLogPre").textContent = cap
@@ -225,13 +261,17 @@ async function loadDebugPanels() {
     : "（打开一次光鸭云盘网页版后显示）";
 }
 
-// ---------- 启动 ----------
+// ---------- 启动（用 storage.onChanged 替代 5 秒轮询） ----------
 
-load();
-loadDebugPanels();
-setInterval(() => {
-  if (document.visibilityState === "visible") {
-    load();
+load().then(() => loadDebugPanels());
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.creds || changes.userInfo || changes.settings) {
+    load().then(() => loadDebugPanels());
+    return;
+  }
+  if (changes.gyCaptureLog || changes.gyDiag || changes.gyCredShape || changes.gyUserRaw) {
     loadDebugPanels();
   }
-}, 5000);
+});

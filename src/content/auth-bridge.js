@@ -28,12 +28,13 @@
       if (typeof v === "string") {
         if (/^access_?token$/i.test(k) && v.length > 20) found.access_token = v;
         else if (/^refresh_?token$/i.test(k) && v.length > 20) found.refresh_token = v;
+        else if (/^expires_?at$/i.test(k) && v.length >= 10) {
+          const ts = Date.parse(v);
+          if (Number.isFinite(ts)) found.expires_at = ts;
+        }
       } else if (typeof v === "number") {
         if (/^expires_?in$/i.test(k)) found.expires_in = v;
         else if (/^expire[s_]?(at|time|d)?$/i.test(k)) found.expire_time = v;
-      } else if (typeof v === "string" && /^expires_?at$/i.test(k) && v.length >= 20) {
-        const ts = Date.parse(v);
-        if (Number.isFinite(ts)) found.expires_at = ts;
       } else if (v && typeof v === "object") {
         extractTokens(v, found);
       }
@@ -169,6 +170,10 @@
         const obj = JSON.parse(raw);
         const replaced = replaceDeep(obj, patch);
         localStorage.setItem(key, JSON.stringify(replaced));
+        const updated = readCreds();
+        if (updated) {
+          lastSnapshot = `${updated.rawKey}|${updated.accessToken}|${updated.refreshToken}`;
+        }
         return true;
       } catch (e) {}
     }

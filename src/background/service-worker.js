@@ -1,7 +1,7 @@
 // 光鸭闪推 - background service worker
-// 负责光鸭云盘 API 调用、登录凭证管理、推送任务、右键菜单与通知。
+// 负责光鸭云盘 API 调用、登录凭证管理、推送任务、批量队列、推送历史、右键菜单与通知。
 
-import { normalizeLink } from "../shared/link-parser.js";
+import { normalizeLink, extractLinks, getLinkKey, DEFAULT_HTTP_EXTS } from "../shared/link-parser.js";
 import {
   APP_VERSION,
   LATEST_RELEASE_API,
@@ -9,15 +9,11 @@ import {
   compareVersions,
 } from "../shared/app-meta.js";
 
-const SW_BUILD = "2.2.2";
+const SW_BUILD = APP_VERSION;
 const CLIENT_ID = "aMe-8VSlkrbQXpUR";
-
-async function debugEnabled() {
-  const { settings } = await chrome.storage.local.get("settings");
-  return !!(settings && settings.debugMode);
-}
 const API_BASE = "https://api.guangyapan.com";
 const ACCOUNT_BASE = "https://account.guangyapan.com";
+const MAX_HISTORY_ITEMS = 300;
 
 const DEFAULT_SETTINGS = {
   confirmBeforePush: true, // 推送前解析并显示名称/大小，需二次确认
@@ -26,14 +22,33 @@ const DEFAULT_SETTINGS = {
   sniffMagnet: true,
   sniffEd2k: true,
   sniffThunder: true,
-  sniffHttp: false, // http 直链页面太多，默认不嗅探
+  sniffHttp: false, // http 直链默认关闭，开启后按扩展名白名单匹配
+  sniffHttpExts: DEFAULT_HTTP_EXTS.join(","),
   sniffPlainText: true, // 嗅探正文纯文本中的磁力链接
+  sniffBareHash: false, // 嗅探纯 40 位 InfoHash（神秘代码）
   showPagePanel: true, // 页面右下角“发现 N 个链接”面板
   defaultParentId: "", // '' = 云下载默认目录
+  defaultParentName: "",
   autoRefresh: true, // 401 时用 refresh_token 自动续期并回写网页版
   blacklist: "", // 每行一个 host 通配，如 *.example.com
   debugMode: false, // 调试诊断面板与日志
 };
+
+// ---------- 内存短缓存（配合 storage.onChanged 自动失效） ----------
+
+let cachedSettings = null;
+let cachedCreds = undefined; // undefined = 未加载，null = 未登录
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.settings) cachedSettings = null;
+  if (changes.creds) cachedCreds = undefined;
+});
+
+async function debugEnabled() {
+  const settings = await getSettings();
+  return !!settings.debugMode;
+}
 
 async function checkForUpdate({ force = false } = {}) {
   const cached = await getStore("updateStatus", null);
@@ -99,24 +114,46 @@ async function setStore(key, value) {
 }
 
 async function getSettings() {
+  if (cachedSettings) return cachedSettings;
   const saved = await getStore("settings", {});
-  return { ...DEFAULT_SETTINGS, ...saved };
+  cachedSettings = { ...DEFAULT_SETTINGS, ...saved };
+  return cachedSettings;
 }
 
 async function updateSettings(patch) {
   const merged = { ...(await getSettings()), ...patch };
+  cachedSettings = merged;
   await setStore("settings", merged);
-  // 嗅探脚本通过 chrome.storage.onChanged 自行感知变化
   return merged;
+}
+
+// ---------- 推送历史与去重 ----------
+
+async function recordPushHistory(url, name = "") {
+  const key = getLinkKey(url);
+  if (!key) return;
+  const list = await getStore("pushHistory", []);
+  const filtered = list.filter((item) => item.key !== key);
+  filtered.unshift({
+    key,
+    url,
+    name: name || "",
+    at: Date.now(),
+  });
+  const trimmed = filtered.slice(0, MAX_HISTORY_ITEMS);
+  await setStore("pushHistory", trimmed);
 }
 
 // ---------- 凭证 ----------
 
 async function getCreds() {
-  return getStore("creds", null);
+  if (cachedCreds !== undefined) return cachedCreds;
+  cachedCreds = await getStore("creds", null);
+  return cachedCreds;
 }
 
 async function saveCreds(creds) {
+  cachedCreds = creds;
   await setStore("creds", creds);
 }
 
@@ -145,7 +182,6 @@ async function handleCapture(payload) {
     } catch (e) {}
   }
   if (!payload || !payload.accessToken) {
-    // 网页版已登出
     const old = await getCreds();
     if (old) {
       await saveCreds(null);
@@ -158,21 +194,19 @@ async function handleCapture(payload) {
   if (
     prev &&
     prev.accessToken === payload.accessToken &&
-    // 此前存的数据缺 refresh_token 而新捕获有时，仍需走完整保存修复
     (prev.refreshToken || !payload.refreshToken)
   ) {
-    return { ok: true }; // 无变化
+    return { ok: true };
   }
   await saveCreds({
     accessToken: payload.accessToken,
-    // SDK 续期写入的瞬间可能读到不完整凭证：空值不覆盖已有 refresh_token
     refreshToken: payload.refreshToken || prev?.refreshToken || "",
-    sub: payload.sub || "",
-    expiresAt: payload.expiresAt || prev?.expiresAt || null, // 毫秒时间戳，可能为 null
+    sub: payload.sub || prev?.sub || "",
+    expiresAt: payload.expiresAt || prev?.expiresAt || null,
     capturedAt: Date.now(),
     lastRefreshAt: prev?.lastRefreshAt || null,
-    rawKey: payload.rawKey || "",
-    did: payload.did || "",
+    rawKey: payload.rawKey || prev?.rawKey || "",
+    did: payload.did || prev?.did || "",
   });
   if (!prev) {
     notify("登录成功", "已同步光鸭云盘网页版登录态，可以开始推送啦 🦆");
@@ -202,13 +236,15 @@ function accountHeaders(did, bearer) {
 }
 
 // 用 refresh_token 换新 access_token，并尽量回写网页版 localStorage
-let lastRefreshAttempt = 0; // 限流：两次续期尝试至少间隔 60 秒
+// 使用并发锁复用同一刷新请求，避免并发 401 互相撞限流导致误清登录态
+let refreshingPromise = null;
+let lastRefreshFailAt = 0;
 
-async function refreshAccessToken() {
+async function doRefreshAccessToken({ force = false } = {}) {
   const creds = await getCreds();
   if (!creds || !creds.refreshToken) return false;
-  if (Date.now() - lastRefreshAttempt < 60_000) return false;
-  lastRefreshAttempt = Date.now();
+  if (!force && Date.now() - lastRefreshFailAt < 60_000) return false;
+
   const did = creds.did || (await ensureDid());
   let resp;
   try {
@@ -222,9 +258,12 @@ async function refreshAccessToken() {
       }),
     });
   } catch (e) {
+    lastRefreshFailAt = Date.now();
     return false;
   }
+
   if (!resp.ok) {
+    lastRefreshFailAt = Date.now();
     if (resp.status === 401 || resp.status === 403) {
       await saveCreds(null);
       await setStore("userInfo", null);
@@ -232,10 +271,16 @@ async function refreshAccessToken() {
     }
     return false;
   }
+
   const data = await resp.json().catch(() => null);
   const accessToken = data?.access_token;
-  if (!accessToken) return false;
+  if (!accessToken) {
+    lastRefreshFailAt = Date.now();
+    return false;
+  }
+
   const expiresAt = data.expires_in ? Date.now() + data.expires_in * 1000 : null;
+  const nextRefreshToken = data.refresh_token || creds.refreshToken;
 
   // 回写网页版（保持网页与插件 token 一致，避免 refresh_token 轮换互相踢）
   let writeBackOk = false;
@@ -250,7 +295,7 @@ async function refreshAccessToken() {
           type: "GY_WRITE_CREDS",
           patch: {
             access_token: accessToken,
-            refresh_token: data.refresh_token || creds.refreshToken,
+            refresh_token: nextRefreshToken,
             expires_in: data.expires_in ?? undefined,
           },
         })
@@ -262,19 +307,29 @@ async function refreshAccessToken() {
   await saveCreds({
     ...creds,
     accessToken,
-    refreshToken: data.refresh_token || creds.refreshToken,
+    refreshToken: nextRefreshToken,
     expiresAt,
     lastRefreshAt: Date.now(),
     writeBackOk,
   });
+  lastRefreshFailAt = 0;
   return true;
 }
 
-// 判断凭证是否快过期（10 分钟内到期；expiresAt 未知时按抓取时间超过 90 分钟算）
-async function tokenNeedsRefresh(creds) {
+function refreshAccessToken(opts = {}) {
+  if (refreshingPromise) return refreshingPromise;
+  refreshingPromise = doRefreshAccessToken(opts).finally(() => {
+    refreshingPromise = null;
+  });
+  return refreshingPromise;
+}
+
+// 判断凭证是否快过期（10 分钟内到期；expiresAt 未知时按抓取/上次续期时间超过 90 分钟算）
+function tokenNeedsRefresh(creds) {
   if (!creds) return false;
   if (creds.expiresAt) return Date.now() > creds.expiresAt - 10 * 60 * 1000;
-  return Date.now() - (creds.capturedAt || 0) > 90 * 60 * 1000;
+  const baseTime = Math.max(creds.capturedAt || 0, creds.lastRefreshAt || 0);
+  return Date.now() - baseTime > 90 * 60 * 1000;
 }
 
 // 主动续期：token 快过期时提前刷新，避免推送时才 401
@@ -283,25 +338,33 @@ async function keepAlive() {
   if (!creds || !creds.refreshToken) return false;
   const settings = await getSettings();
   if (!settings.autoRefresh) return false;
-  if (!(await tokenNeedsRefresh(creds))) return false;
+  if (!tokenNeedsRefresh(creds)) return false;
   return refreshAccessToken();
 }
 
 // ---------- API 客户端 ----------
 
 async function apiCall(path, body, { retry = true } = {}) {
-  const creds = await getCreds();
+  let creds = await getCreds();
   if (!creds) {
     const err = new Error("未登录");
     err.needLogin = true;
     throw err;
   }
-  {
-    const settings = await getSettings();
-    if (settings.autoRefresh && creds.refreshToken && (await tokenNeedsRefresh(creds))) {
-      await refreshAccessToken();
+  const settings = await getSettings();
+  if (settings.autoRefresh && creds.refreshToken && tokenNeedsRefresh(creds)) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) {
+      // 关键修复：续期成功后重新读取最新 creds，避免仍用旧 accessToken 发请求
+      creds = await getCreds();
+      if (!creds) {
+        const err = new Error("未登录");
+        err.needLogin = true;
+        throw err;
+      }
     }
   }
+
   const did = creds.did || (await ensureDid());
   let resp;
   try {
@@ -322,16 +385,23 @@ async function apiCall(path, body, { retry = true } = {}) {
     err.network = true;
     throw err;
   }
+
   if (resp.status === 401 && retry) {
-    const settings = await getSettings();
     if (settings.autoRefresh && (await refreshAccessToken())) {
       return apiCall(path, body, { retry: false });
     }
+    // 仅当凭证确实未被其他并发请求刷新成功时才清空
+    const latest = await getCreds();
+    if (latest && latest.accessToken !== creds.accessToken) {
+      return apiCall(path, body, { retry: false });
+    }
     await saveCreds(null);
+    await setStore("userInfo", null);
     const err = new Error("登录已过期，请重新登录光鸭云盘网页版");
     err.needLogin = true;
     throw err;
   }
+
   const data = await resp.json().catch(() => null);
   if (!resp.ok) {
     throw new Error(data?.msg || `请求失败 (HTTP ${resp.status})`);
@@ -362,7 +432,6 @@ async function fetchUserInfo() {
   }
   if (!data) return null;
 
-  // 调试：记录字段名与短值（不含长 token）
   if (await debugEnabled()) {
     const shallow = {};
     for (const [k, v] of Object.entries(data)) {
@@ -382,7 +451,6 @@ async function fetchUserInfo() {
     } catch (e) {}
   }
 
-  // 昵称/头像可能在顶层，也可能在 providers[0] 里
   const p0 = Array.isArray(data.providers) && data.providers[0] ? data.providers[0] : {};
   const pick = (...vals) => {
     for (const v of vals) {
@@ -446,7 +514,7 @@ async function fetchUserInfo() {
   return info;
 }
 
-// ---------- 业务：解析 / 推送 / 目录 / 任务 ----------
+// ---------- 业务：解析 / 推送 / 批量队列 / 目录 / 任务 ----------
 
 function pickList(data) {
   const d = data?.data ?? data;
@@ -468,18 +536,21 @@ async function resolveUrl(url) {
   };
 }
 
-async function createTask(url) {
+async function createTask(url, parentIdOverride) {
   const settings = await getSettings();
+  const parentId =
+    parentIdOverride !== undefined ? parentIdOverride : settings.defaultParentId ?? "";
   const data = await apiCall("nd.bizcloudcollection.s/v1/create_task", {
     url,
-    parentId: settings.defaultParentId ?? "",
+    parentId,
   });
   const d = data?.data ?? {};
-  return { taskId: d.taskId ?? d.id ?? "", name: d.name ?? d.taskName ?? "" };
+  const taskName = d.name ?? d.taskName ?? "";
+  await recordPushHistory(url, taskName).catch(() => {});
+  return { taskId: d.taskId ?? d.id ?? "", name: taskName };
 }
 
 function detectIsDir(it) {
-  // 兼容多种可能的目录标记字段
   if (it.dir !== undefined) return !!it.dir;
   if (it.isDir !== undefined) return !!it.isDir;
   if (it.isDirectory !== undefined) return !!it.isDirectory;
@@ -487,7 +558,7 @@ function detectIsDir(it) {
   if (it.res_type !== undefined) return it.res_type === 2;
   if (it.dirType !== undefined) return it.dirType === 2;
   if (it.type !== undefined) return it.type === 2 || it.type === "dir";
-  return null; // 未知
+  return null;
 }
 
 async function listFolders(parentId = "") {
@@ -500,7 +571,6 @@ async function listFolders(parentId = "") {
       sortType: 0,
       ...extra,
     });
-  // 优先让服务端只返回目录（resType=2），失败或为空则拉全量后本地过滤
   let items = [];
   let dirOnly = false;
   let data = await call({ resType: 2 }).catch(() => null);
@@ -538,8 +608,14 @@ async function listTasks() {
   }));
 }
 
+function toPushUrl(raw) {
+  const link = normalizeLink(raw, { allowBareHash: true });
+  if (!link) return (raw || "").trim();
+  return link.type === "thunder" && link.inner ? link.inner : link.url;
+}
+
 // 推送入口：confirmBeforePush 开启时先解析返回 needConfirm
-async function pushFlow(url, { skipConfirm = false } = {}) {
+async function pushFlow(url, { skipConfirm = false, parentId, silent = false } = {}) {
   const settings = await getSettings();
   if (!skipConfirm && settings.confirmBeforePush) {
     let info = null;
@@ -547,26 +623,101 @@ async function pushFlow(url, { skipConfirm = false } = {}) {
       info = await resolveUrl(url);
     } catch (e) {
       if (e.needLogin) throw e;
-      // 解析失败不阻塞，继续直接推送（服务端创建时还会再解析）
     }
     return { needConfirm: true, info };
   }
-  const task = await createTask(url);
-  if (settings.notifyOnSuccess) {
-    notify(
-      "推送成功 🦆",
-      task.name ? `「${task.name}」已添加到云下载` : "任务已添加到云下载"
-    );
+  const task = await createTask(url, parentId);
+  if (!silent) {
+    if (settings.notifyOnSuccess) {
+      notify(
+        "推送成功 🦆",
+        task.name ? `「${task.name}」已添加到云下载` : "任务已添加到云下载"
+      );
+    }
+    flashBadge("✓", "#22c55e");
   }
-  flashBadge("✓", "#22c55e");
-  return { ok: true, name: task.name };
+  return { ok: true, name: task.name, key: getLinkKey(url) };
 }
 
-// ---------- 链接识别（供右键菜单/弹窗复用） ----------
+// 后台批量推送队列：可控并发（2 路），不依赖弹窗/页面存活
+async function pushBatch(urls, { parentId } = {}) {
+  const cleanUrls = [];
+  const seen = new Set();
+  for (const raw of urls || []) {
+    const finalUrl = toPushUrl(raw);
+    const key = getLinkKey(finalUrl);
+    if (!finalUrl || seen.has(key)) continue;
+    seen.add(key);
+    cleanUrls.push(finalUrl);
+  }
+  if (!cleanUrls.length) return { ok: true, total: 0, success: 0, failed: 0, pushedKeys: [] };
+
+  const creds = await getCreds();
+  if (!creds) {
+    return { ok: false, needLogin: true, error: "请先登录光鸭云盘网页版" };
+  }
+
+  let success = 0;
+  let failed = 0;
+  let needLogin = false;
+  const pushedKeys = [];
+  const errors = [];
+  const concurrency = 2;
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < cleanUrls.length && !needLogin) {
+      const idx = cursor++;
+      const url = cleanUrls[idx];
+      try {
+        const res = await pushFlow(url, { skipConfirm: true, parentId, silent: true });
+        if (res?.ok) {
+          success += 1;
+          if (res.key) pushedKeys.push(res.key);
+        } else {
+          failed += 1;
+        }
+      } catch (e) {
+        if (e?.needLogin) {
+          needLogin = true;
+          return;
+        }
+        failed += 1;
+        if (errors.length < 5) errors.push(e?.message || String(e));
+      }
+      if (cursor < cleanUrls.length && !needLogin) {
+        await new Promise((r) => setTimeout(r, 220));
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, cleanUrls.length) }, worker));
+
+  const settings = await getSettings();
+  if (needLogin) {
+    badgeError();
+    notify("请先登录", "登录态已过期，请打开光鸭云盘网页版登录后重试。");
+    return { ok: false, needLogin: true, total: cleanUrls.length, success, failed, pushedKeys };
+  }
+
+  if (success > 0) {
+    flashBadge(String(success), failed > 0 ? "#f59e0b" : "#22c55e");
+  } else {
+    badgeError();
+  }
+  if (settings.notifyOnSuccess) {
+    notify(
+      "批量推送完成 🦆",
+      `共 ${cleanUrls.length} 个链接：成功 ${success} 个${failed ? `，失败 ${failed} 个` : ""}`
+    );
+  }
+  return { ok: true, total: cleanUrls.length, success, failed, pushedKeys, errors };
+}
 
 // ---------- 通知 / 徽标 ----------
 
 let notifySeq = 0;
+let badgeTimer = 0;
 
 function notify(title, message) {
   chrome.notifications.create(`gy-${Date.now()}-${notifySeq++}`, {
@@ -582,9 +733,12 @@ chrome.notifications.onClicked.addListener(() => {
 });
 
 function flashBadge(text, color) {
+  clearTimeout(badgeTimer);
   chrome.action.setBadgeBackgroundColor({ color });
   chrome.action.setBadgeText({ text });
-  setTimeout(() => chrome.action.setBadgeText({ text: "" }), 3000);
+  badgeTimer = setTimeout(() => {
+    chrome.action.setBadgeText({ text: "" });
+  }, 3000);
 }
 
 function badgeError() {
@@ -592,7 +746,6 @@ function badgeError() {
 }
 
 // ---------- Token 保活 ----------
-// SW 每次唤醒都检查一次；闹钟作为兜底（SW 长期不活动时定时唤醒）
 chrome.alarms.get("gy-keepalive", (alarm) => {
   if (!alarm) chrome.alarms.create("gy-keepalive", { periodInMinutes: 15 });
 });
@@ -619,11 +772,33 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info) => {
-  const source = info.menuItemId === "gy-push-link" ? info.linkUrl : info.selectionText;
+  const isSelection = info.menuItemId === "gy-push-selection";
+  const source = isSelection ? info.selectionText : info.linkUrl;
   if (!source) return;
-  const link = normalizeLink(source);
+
+  if (isSelection) {
+    const links = extractLinks(source, { allowBareHash: true });
+    if (!links.length) {
+      notify("无法推送", "未识别到磁力 / ed2k / 迅雷 / InfoHash / HTTP 链接。");
+      return;
+    }
+    if (links.length > 1) {
+      await pushBatch(links.map((l) => l.inner || l.url));
+      return;
+    }
+    const finalUrl = links[0].inner || links[0].url;
+    try {
+      await pushFlow(finalUrl, { skipConfirm: true });
+    } catch (e) {
+      badgeError();
+      notify(e.needLogin ? "请先登录" : "推送失败", e.needLogin ? "请打开光鸭云盘网页版登录后重试。" : e.message || String(e));
+    }
+    return;
+  }
+
+  const link = normalizeLink(source, { allowBareHash: true });
   if (!link) {
-    notify("无法推送", "未识别到磁力/ed2k/迅雷/HTTP 链接。");
+    notify("无法推送", "未识别到磁力 / ed2k / 迅雷 / HTTP 链接。");
     return;
   }
   const finalUrl = link.type === "thunder" && link.inner ? link.inner : link.url;
@@ -672,23 +847,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case "GY_RESOLVE":
         try {
-          return { ok: true, info: await resolveUrl(msg.url) };
+          return { ok: true, info: await resolveUrl(toPushUrl(msg.url)) };
         } catch (e) {
           return { ok: false, error: e.message, needLogin: !!e.needLogin };
         }
 
       case "GY_PUSH": {
         try {
-          const link = normalizeLink(msg.url);
-          const finalUrl = link
-            ? link.type === "thunder" && link.inner
-              ? link.inner
-              : link.url
-            : (msg.url || "").trim();
-          return await pushFlow(finalUrl, { skipConfirm: !!msg.skipConfirm });
+          const finalUrl = toPushUrl(msg.url);
+          return await pushFlow(finalUrl, {
+            skipConfirm: !!msg.skipConfirm,
+            parentId: msg.parentId,
+          });
         } catch (e) {
           return { ok: false, error: e.message, needLogin: !!e.needLogin };
         }
+      }
+
+      case "GY_PUSH_BATCH": {
+        try {
+          return await pushBatch(msg.urls || [], { parentId: msg.parentId });
+        } catch (e) {
+          return { ok: false, error: e.message, needLogin: !!e.needLogin };
+        }
+      }
+
+      case "GY_GET_HISTORY": {
+        const history = await getStore("pushHistory", []);
+        return { ok: true, history };
+      }
+
+      case "GY_CLEAR_HISTORY": {
+        await setStore("pushHistory", []);
+        return { ok: true };
       }
 
       case "GY_LIST_FOLDERS":
@@ -716,8 +907,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return { ok: true, settings: await updateSettings(msg.patch || {}) };
 
       case "GY_FORCE_REFRESH": {
-        const ok = await refreshAccessToken();
-        if (!ok) return { ok: false, error: "续期失败（无可用的 refresh_token 或刚刚尝试过）" };
+        const ok = await refreshAccessToken({ force: true });
+        if (!ok) return { ok: false, error: "续期失败（无可用的 refresh_token 或服务端拒绝）" };
         const creds = await getCreds();
         return { ok: true, expiresAt: creds?.expiresAt || null };
       }
